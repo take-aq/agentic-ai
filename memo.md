@@ -1,0 +1,17 @@
+- ポイント追加
+  - handler.addPoints
+    - リクエストから追加量と理由を取得
+    - storeの中にbalancesとhistoriesがある
+      - balanceの方は単に数値として持ち、加算する
+      - historyの方はmodelに入れた後、追加・使用の履歴を配列で管理
+- ポイント使用
+  - handler.usePoints
+    - ロジックは追加と同じだが、balanceは減算となり、historyは追加するがtype: `use`で保存する
+- 残高取得
+  - handler.getBalance
+    - 単にストアから当該ユーザーIDの残高を取得して返す
+      - balanceは１ユーザー１要素
+- 履歴取得
+  - handler.getHisotry
+    - ストアから当該ユーザーのhisotryだけを抽出して返す
+      - historyは１ユーザーにつき複数存在する
