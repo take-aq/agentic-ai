@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
+	"points-api/model"
 	"points-api/store"
 )
 
@@ -19,8 +21,9 @@ func New(s *store.Store) *Handler {
 func (h *Handler) AddPoints(w http.ResponseWriter, r *http.Request) {
 	userID := r.PathValue("userId")
 	var req struct {
-		Amount int    `json:"amount"`
-		Reason string `json:"reason"`
+		Amount    int        `json:"amount"`
+		Reason    string     `json:"reason"`
+		ExpiresAt *time.Time `json:"expiresAt"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -30,8 +33,12 @@ func (h *Handler) AddPoints(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "amount must be at least 1")
 		return
 	}
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(time.Now()) {
+		writeError(w, http.StatusBadRequest, "expiresAt must be in the future")
+		return
+	}
 
-	history, _ := h.store.AddPoints(userID, req.Amount, req.Reason)
+	history, _ := h.store.AddPoints(userID, req.Amount, req.Reason, req.ExpiresAt)
 	writeJSON(w, http.StatusOK, history)
 }
 
@@ -90,6 +97,8 @@ func (h *Handler) CancelPoints(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "cannot cancel an add transaction")
 		case errors.Is(err, store.ErrAlreadyCanceled):
 			writeError(w, 208, "already canceled")
+		case errors.Is(err, store.ErrPointsExpired):
+			writeError(w, http.StatusUnprocessableEntity, "points expired")
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error())
 		}
@@ -110,7 +119,23 @@ func (h *Handler) GetBalance(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) GetHistory(w http.ResponseWriter, r *http.Request) {
 	userID := r.PathValue("userId")
 	history := h.store.GetHistory(userID)
-	writeJSON(w, http.StatusOK, history)
+
+	now := time.Now()
+	resp := make([]historyResponse, 0, len(history))
+	for _, item := range history {
+		resp = append(resp, historyResponse{
+			PointHistory: item,
+			Expired:      item.ExpiresAt != nil && !item.ExpiresAt.After(now),
+		})
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// historyResponse augments a stored record with the expired flag, computed
+// against the current time when the response is generated.
+type historyResponse struct {
+	model.PointHistory
+	Expired bool `json:"expired"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
