@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -15,26 +16,42 @@ var (
 	ErrHistoryNotFound     = errors.New("history not found")
 	ErrCancelAddNotAllowed = errors.New("cannot cancel an add transaction")
 	ErrAlreadyCanceled     = errors.New("already canceled")
+	ErrPointsExpired       = errors.New("points expired")
 )
+
+// lot is a single grant of points with its own expiry and remaining balance.
+type lot struct {
+	addHistoryID string
+	createdAt    time.Time
+	expiresAt    *time.Time
+	remaining    int
+}
+
+// consumption records how much a use transaction drew from a given lot.
+type consumption struct {
+	addHistoryID string
+	amount       int
+}
 
 type Store struct {
 	mu       sync.RWMutex
-	balances map[string]int
+	lots     map[string][]*lot        // userID -> grant lots, in creation order
+	consumed map[string][]consumption // use historyID -> breakdown of consumed lots
 	history  []model.PointHistory
 }
 
 func New() *Store {
 	return &Store{
-		balances: make(map[string]int),
+		lots:     make(map[string][]*lot),
+		consumed: make(map[string][]consumption),
 		history:  make([]model.PointHistory, 0),
 	}
 }
 
-func (s *Store) AddPoints(userID string, amount int, reason string) (model.PointHistory, error) {
+func (s *Store) AddPoints(userID string, amount int, reason string, expiresAt *time.Time) (model.PointHistory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.balances[userID] += amount
 	h := model.PointHistory{
 		HistoryID: newID(),
 		UserID:    userID,
@@ -42,8 +59,15 @@ func (s *Store) AddPoints(userID string, amount int, reason string) (model.Point
 		Amount:    amount,
 		Reason:    reason,
 		CreatedAt: time.Now(),
+		ExpiresAt: expiresAt,
 	}
 	s.history = append(s.history, h)
+	s.lots[userID] = append(s.lots[userID], &lot{
+		addHistoryID: h.HistoryID,
+		createdAt:    h.CreatedAt,
+		expiresAt:    expiresAt,
+		remaining:    amount,
+	})
 	return h, nil
 }
 
@@ -51,19 +75,40 @@ func (s *Store) UsePoints(userID string, amount int, reason string) (model.Point
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.balances[userID] < amount {
+	now := time.Now()
+	usable := s.usableLots(userID, now)
+
+	total := 0
+	for _, l := range usable {
+		total += l.remaining
+	}
+	if total < amount {
 		return model.PointHistory{}, ErrInsufficientBalance
 	}
-	s.balances[userID] -= amount
+
 	h := model.PointHistory{
 		HistoryID: newID(),
 		UserID:    userID,
 		Type:      "use",
 		Amount:    amount,
 		Reason:    reason,
-		CreatedAt: time.Now(),
+		CreatedAt: now,
 	}
+
+	left := amount
+	breakdown := make([]consumption, 0)
+	for _, l := range usable {
+		if left == 0 {
+			break
+		}
+		take := min(l.remaining, left)
+		l.remaining -= take
+		left -= take
+		breakdown = append(breakdown, consumption{addHistoryID: l.addHistoryID, amount: take})
+	}
+
 	s.history = append(s.history, h)
+	s.consumed[h.HistoryID] = breakdown
 	return h, nil
 }
 
@@ -84,17 +129,27 @@ func (s *Store) CancelPoints(userID, historyID, reason string) (model.PointHisto
 			if h.CancelHistoryID != nil {
 				return model.PointHistory{}, ErrAlreadyCanceled
 			}
+			now := time.Now()
+			breakdown := s.consumed[historyID]
+			for _, c := range breakdown {
+				l := s.findLot(userID, c.addHistoryID)
+				if isExpired(l.expiresAt, now) {
+					return model.PointHistory{}, ErrPointsExpired
+				}
+			}
+			for _, c := range breakdown {
+				s.findLot(userID, c.addHistoryID).remaining += c.amount
+			}
 			cancel := model.PointHistory{
 				HistoryID: newID(),
 				UserID:    userID,
 				Type:      "cancel",
 				Amount:    h.Amount,
 				Reason:    reason,
-				CreatedAt: time.Now(),
+				CreatedAt: now,
 			}
 			s.history[i].CancelHistoryID = &cancel.HistoryID
 			s.history = append(s.history, cancel)
-			s.balances[userID] += h.Amount
 			return cancel, nil
 		}
 	}
@@ -104,7 +159,16 @@ func (s *Store) CancelPoints(userID, historyID, reason string) (model.PointHisto
 func (s *Store) GetBalance(userID string) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.balances[userID]
+
+	now := time.Now()
+	total := 0
+	for _, l := range s.lots[userID] {
+		if l.remaining <= 0 || isExpired(l.expiresAt, now) {
+			continue
+		}
+		total += l.remaining
+	}
+	return total
 }
 
 func (s *Store) GetHistory(userID string) []model.PointHistory {
@@ -118,6 +182,50 @@ func (s *Store) GetHistory(userID string) []model.PointHistory {
 		}
 	}
 	return result
+}
+
+// usableLots returns lots with a positive, non-expired balance, sorted by
+// consumption priority: soonest expiry first, no-expiry last, ties broken by
+// creation order.
+func (s *Store) usableLots(userID string, now time.Time) []*lot {
+	usable := make([]*lot, 0)
+	for _, l := range s.lots[userID] {
+		if l.remaining <= 0 || isExpired(l.expiresAt, now) {
+			continue
+		}
+		usable = append(usable, l)
+	}
+	sort.SliceStable(usable, func(i, j int) bool {
+		ei, ej := usable[i].expiresAt, usable[j].expiresAt
+		switch {
+		case ei == nil && ej == nil:
+			return usable[i].createdAt.Before(usable[j].createdAt)
+		case ei == nil:
+			return false
+		case ej == nil:
+			return true
+		case !ei.Equal(*ej):
+			return ei.Before(*ej)
+		default:
+			return usable[i].createdAt.Before(usable[j].createdAt)
+		}
+	})
+	return usable
+}
+
+func (s *Store) findLot(userID, addHistoryID string) *lot {
+	for _, l := range s.lots[userID] {
+		if l.addHistoryID == addHistoryID {
+			return l
+		}
+	}
+	return nil
+}
+
+// isExpired reports whether a lot with the given expiry is expired at now.
+// A nil expiry never expires; expiry is reached once now is at or past it.
+func isExpired(expiresAt *time.Time, now time.Time) bool {
+	return expiresAt != nil && !expiresAt.After(now)
 }
 
 func newID() string {
